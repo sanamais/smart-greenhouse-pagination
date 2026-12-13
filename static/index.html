@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Розумна теплиця</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #f5f6f3; --card: #ffffff; --text: #1d2420; --muted: #66706a;
+    --border: #dde1dc; --accent: #2f7d4f; --accent-text: #ffffff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px 16px 40px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .subtitle { color: var(--muted); margin: 0 0 20px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 16px; margin-bottom: 16px;
+  }
+  .label { font-size: 12px; font-weight: 600; color: var(--muted);
+           text-transform: uppercase; letter-spacing: .04em; margin-bottom: 6px; }
+
+  /* Вибір показника */
+  .metrics { display: flex; flex-wrap: wrap; gap: 8px; }
+  .metrics button {
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    border-radius: 8px; padding: 8px 14px; font: inherit; cursor: pointer;
+  }
+  .metrics button.active { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+
+  /* Фільтри */
+  .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-top: 16px; }
+  input, select {
+    width: 100%; padding: 8px 10px; font: inherit; color: var(--text);
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+  }
+  .quick { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .quick button {
+    border: none; background: transparent; color: var(--accent);
+    font: inherit; padding: 4px 0; margin-right: 12px; cursor: pointer; text-decoration: underline;
+  }
+
+  /* Статистика */
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .stat .value { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .stat .unit { font-size: 14px; color: var(--muted); font-weight: 400; }
+
+  .chart-box { position: relative; height: 380px; }
+  .error { color: #b3261e; margin-top: 8px; }
+  .empty { color: var(--muted); padding: 40px 0; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Розумна теплиця</h1>
+  <p class="subtitle">Показники датчиків. Дані фільтрує та усереднює сервер через <code>/api/chart</code>.</p>
+
+  <section class="card">
+    <div class="label">Показник</div>
+    <div class="metrics" id="metrics"></div>
+
+    <div class="filters">
+      <div>
+        <div class="label">Від</div>
+        <input type="datetime-local" id="dateFrom">
+      </div>
+      <div>
+        <div class="label">До</div>
+        <input type="datetime-local" id="dateTo">
+      </div>
+      <div>
+        <div class="label">Точки графіка</div>
+        <select id="group">
+          <option value="raw">Кожен вимір (5 хв)</option>
+          <option value="hour" selected>Середнє за годину</option>
+          <option value="day">Середнє за день</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="quick">
+      <button data-range="all">Увесь період</button>
+      <button data-range="24">Остання доба</button>
+      <button data-range="6">Останні 6 годин</button>
+    </div>
+    <div class="error" id="error"></div>
+  </section>
+
+  <section class="stats">
+    <div class="card stat"><div class="label">Вимірів</div><div class="value" id="sCount">–</div></div>
+    <div class="card stat"><div class="label">Мінімум</div><div class="value" id="sMin">–</div></div>
+    <div class="card stat"><div class="label">Максимум</div><div class="value" id="sMax">–</div></div>
+    <div class="card stat"><div class="label">Середнє</div><div class="value" id="sAvg">–</div></div>
+  </section>
+
+  <section class="card">
+    <div class="chart-box"><canvas id="chart"></canvas></div>
+    <div class="empty" id="empty" hidden>За вибраний період даних немає</div>
+  </section>
+</main>
+
+<script>
+// Показники: назва для API → підпис, одиниця, колір лінії
+const METRICS = {
+  temperature:   { name: "Температура",       unit: "°C", color: "#d9572b" },
+  air_humidity:  { name: "Вологість повітря", unit: "%",  color: "#2b7bd9" },
+  soil_humidity: { name: "Вологість ґрунту",  unit: "%",  color: "#8a5a2b" },
+  light:         { name: "Освітленість",      unit: "лк", color: "#c9a000" },
+};
+
+let metric = "temperature";
+let fullRange = null;  // перший і останній вимір у базі
+let chart = null;
+
+const $ = id => document.getElementById(id);
+
+// Кнопки вибору показника
+for (const [key, m] of Object.entries(METRICS)) {
+  const btn = document.createElement("button");
+  btn.textContent = m.name;
+  btn.dataset.metric = key;
+  btn.onclick = () => { metric = key; render(); };
+  $("metrics").append(btn);
+}
+
+// Запит до API з параметрами фільтра
+async function loadData() {
+  const params = new URLSearchParams({ metric, group: $("group").value });
+  if ($("dateFrom").value) params.set("date_from", $("dateFrom").value);
+  if ($("dateTo").value) params.set("date_to", $("dateTo").value);
+  const res = await fetch("/api/chart?" + params);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Помилка сервера");
+  return data;
+}
+
+function fmt(v, unit) {
+  return v === null ? "–" : `${v.toFixed(2)} <span class="unit">${unit}</span>`;
+}
+
+async function render() {
+  const m = METRICS[metric];
+  document.querySelectorAll("#metrics button").forEach(b =>
+    b.classList.toggle("active", b.dataset.metric === metric));
+  $("error").textContent = "";
+
+  let data;
+  try { data = await loadData(); }
+  catch (e) { $("error").textContent = "Не вдалося отримати дані: " + e.message; return; }
+
+  // Статистика за вибраний період
+  $("sCount").textContent = data.stats.count;
+  $("sMin").innerHTML = fmt(data.stats.min, m.unit);
+  $("sMax").innerHTML = fmt(data.stats.max, m.unit);
+  $("sAvg").innerHTML = fmt(data.stats.avg, m.unit);
+
+  const empty = data.values.length === 0;
+  $("empty").hidden = !empty;
+  $("chart").parentElement.hidden = empty;
+  if (empty) return;
+
+  // Для середнього за день — стовпчики, для решти — лінія
+  const type = data.group === "day" ? "bar" : "line";
+  if (chart) chart.destroy();
+  chart = new Chart($("chart"), {
+    type,
+    data: {
+      labels: data.labels,
+      datasets: [{
+        label: `${m.name}, ${m.unit}`,
+        data: data.values,
+        borderColor: m.color,
+        backgroundColor: type === "bar" ? m.color : m.color + "22",
+        borderWidth: 1.5,
+        pointRadius: data.values.length > 100 ? 0 : 2,
+        fill: type === "line",
+        tension: 0.2,
+      }],
+    },
+    options: {
+      maintainAspectRatio: false,
+      devicePixelRatio: Math.max(window.devicePixelRatio, 2),
+      animation: false,
+      interaction: { mode: "index", intersect: false },
+      plugins: { legend: { display: true } },
+      scales: {
+        x: { ticks: { maxTicksLimit: 8, maxRotation: 0, autoSkipPadding: 24 } },
+        y: { title: { display: true, text: m.unit } },
+      },
+    },
+  });
+}
+
+// Швидкий вибір періоду відносно останнього виміру
+function setRange(range) {
+  if (!fullRange) return;
+  if (range === "all") {
+    $("dateFrom").value = fullRange.first;
+    $("dateTo").value = fullRange.last;
+  } else {
+    const last = new Date(fullRange.last);
+    const from = new Date(last.getTime() - Number(range) * 3600 * 1000);
+    const pad = n => String(n).padStart(2, "0");
+    $("dateFrom").value = `${from.getFullYear()}-${pad(from.getMonth() + 1)}-${pad(from.getDate())}T${pad(from.getHours())}:${pad(from.getMinutes())}`;
+    $("dateTo").value = fullRange.last;
+  }
+  render();
+}
+
+document.querySelectorAll(".quick button").forEach(b => b.onclick = () => setRange(b.dataset.range));
+["dateFrom", "dateTo", "group"].forEach(id => $(id).addEventListener("change", render));
+
+// Старт: дізнаємось увесь період і показуємо графік температури
+(async () => {
+  try {
+    const data = await loadData();
+    fullRange = { first: data.stats.first, last: data.stats.last };
+    setRange("all");
+  } catch (e) {
+    $("error").textContent = "Не вдалося отримати дані: " + e.message;
+  }
+})();
+</script>
+</body>
+</html>
